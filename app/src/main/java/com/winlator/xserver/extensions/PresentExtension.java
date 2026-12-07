@@ -2,7 +2,12 @@ package com.winlator.xserver.extensions;
 
 import static com.winlator.xserver.XClientRequestHandler.RESPONSE_CODE_SUCCESS;
 
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.Process;
 import android.util.SparseArray;
+import android.view.Choreographer;
 
 import com.winlator.renderer.ASurfaceRenderer;
 import com.winlator.renderer.GPUImage;
@@ -29,6 +34,7 @@ import com.winlator.xserver.events.PresentCompleteNotify;
 import com.winlator.xserver.events.PresentIdleNotify;
 
 import java.io.IOException;
+import java.util.List;
 
 public class PresentExtension implements Extension {
     public static final byte MAJOR_OPCODE = -103;
@@ -36,13 +42,17 @@ public class PresentExtension implements Extension {
     public enum Mode { COPY, FLIP, SKIP }
 
     private final SparseArray<Event> events = new SparseArray<>();
-    private SyncExtension syncExtension;
+    // Read by the pacer thread when it releases a pixmap's idle fence.
+    private volatile SyncExtension syncExtension;
     private byte firstEventId = 0;
     private byte firstErrorId = 0;
 
     // Target FPS for the back-pressure limiter. 0 disables limiting (notifies fire
     // immediately). Set from XServerScreen when the user toggles the FPS cap.
     private volatile int frameRateLimit = 0;
+
+    // Refresh rate of the display the game is shown on: the vsync grid the pacer locks to.
+    private volatile float displayRefreshRate = 60f;
 
     // Mailbox semantics for the pacing scheduler: when a new present supersedes a
     // still-pending pixmap on the same window, release the superseded one
@@ -51,124 +61,101 @@ public class PresentExtension implements Extension {
     // multiplier x the cap, so releases must track presents or its generated
     // frames starve the swapchain.
     private volatile boolean eagerIdleRelease = false;
-    private int supersededDrops = 0;
 
     public void setEagerIdleRelease(boolean eager) {
         this.eagerIdleRelease = eager;
     }
 
     private static class PendingIdle {
-        Window window; Pixmap pixmap; int serial; int idleFence;
-        long targetNs;
-        int  vsyncSkips;    // vsyncs left to skip before firing (for fps < refresh)
-        PendingIdle(Window w, Pixmap p, int s, int f, long t, int sk) {
-            window = w; pixmap = p; serial = s; idleFence = f; targetNs = t; vsyncSkips = sk;
+        final Window window; final Pixmap pixmap; final int serial; final int idleFence;
+        PendingIdle(Window w, Pixmap p, int s, int f) {
+            window = w; pixmap = p; serial = s; idleFence = f;
         }
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<Integer, PendingIdle> pendingIdles =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
-    private volatile android.view.Choreographer choreographer = null;
-    private volatile boolean choreographerChecked = false;
-    private final Object choreographerLock = new Object();
-
-    private Thread cpuPacerThread = null;
-    private final java.util.concurrent.PriorityBlockingQueue<PendingIdle> cpuQueue =
-            new java.util.concurrent.PriorityBlockingQueue<>(11,
-                    java.util.Comparator.comparingLong(p -> p.targetNs));
-
-    private static final long FIRE_EARLY_NS = 700_000L; // 0.7 ms
+    // Held pixmaps go back to the game on display vsyncs, from a thread of their own:
+    // the X connector threads have no looper, so they can't get a Choreographer, which
+    // used to leave a busy-waiting pacer thread running for the rest of the process.
+    // pacer, pacerChoreographer and vsyncCallbackPosted are only touched on that thread.
+    private final PresentPacer<PendingIdle> pacer = new PresentPacer<>();
+    private HandlerThread pacerThread;
+    private Handler pacerHandler;
+    private boolean pacerUnavailable = false;
+    private Choreographer pacerChoreographer;
+    private boolean vsyncCallbackPosted = false;
+    private final Choreographer.FrameCallback vsyncCallback = this::onVsync;
 
     public void setFrameRateLimit(int limit) {
         this.frameRateLimit = Math.max(0, limit);
+        if (frameRateLimit == 0) {
+            Handler handler = existingPacerHandler();
+            if (handler != null) handler.post(() -> releaseAll(pacer.drainAll()));
+        }
+    }
+
+    /** The refresh rate of the game's display, so pixmaps are released on its vsync grid. */
+    public void setDisplayRefreshRate(float hz) {
+        if (hz > 1f) displayRefreshRate = hz;
     }
 
     public void close() {
-        if (cpuPacerThread != null) {
-            cpuPacerThread.interrupt();
-            cpuPacerThread = null;
+        HandlerThread thread;
+        Handler handler;
+        synchronized (this) {
+            thread = pacerThread;
+            handler = pacerHandler;
+            pacerThread = null;
+            pacerHandler = null;
+        }
+        if (thread == null) return;
+        // Hand back what is still held, then let the thread end.
+        handler.post(() -> releaseAll(pacer.drainAll()));
+        thread.quitSafely();
+    }
+
+    private synchronized Handler existingPacerHandler() {
+        return pacerHandler;
+    }
+
+    // Null if the thread couldn't start: the caller then releases at once rather than not at all.
+    private synchronized Handler pacerHandler() {
+        if (pacerHandler == null && !pacerUnavailable) {
+            HandlerThread thread = new HandlerThread("PresentPacer", Process.THREAD_PRIORITY_DISPLAY);
+            thread.start();
+            Looper looper = thread.getLooper();
+            if (looper == null) {
+                pacerUnavailable = true;
+                return null;
+            }
+            pacerThread = thread;
+            pacerHandler = new Handler(looper);
+        }
+        return pacerHandler;
+    }
+
+    // Pacer thread.
+    private void postVsyncCallback() {
+        if (vsyncCallbackPosted) return;
+        if (pacerChoreographer == null) pacerChoreographer = Choreographer.getInstance();
+        vsyncCallbackPosted = true;
+        pacerChoreographer.postFrameCallback(vsyncCallback);
+    }
+
+    // Pacer thread, once per display vsync while pixmaps are held.
+    private void onVsync(long frameTimeNanos) {
+        vsyncCallbackPosted = false;
+        long vsyncPeriodNs = (long) (1_000_000_000.0 / displayRefreshRate);
+        releaseAll(pacer.onVsync(frameTimeNanos, frameRateLimit, vsyncPeriodNs));
+        if (pacer.hasPending()) postVsyncCallback();
+    }
+
+    private void releaseAll(List<PendingIdle> idles) {
+        for (PendingIdle idle : idles) {
+            sendIdleNotify(idle.window, idle.pixmap, idle.serial, idle.idleFence);
         }
     }
 
-    private android.view.Choreographer tryGetChoreographer(VulkanRenderer renderer) {
-        if (choreographerChecked) return choreographer;
-        synchronized (choreographerLock) {
-            if (choreographerChecked) return choreographer;
-            choreographerChecked = true;
-            try {
-                if (renderer != null && renderer.xServerView != null) {
-                    choreographer = android.view.Choreographer.getInstance();
-                }
-            } catch (Exception ignored) {
-                android.util.Log.w("PresentExtension", "Choreographer unavailable, using CPU pacer");
-            }
-            if (choreographer == null) {
-                startCpuPacer();
-            }
-            return choreographer;
-        }
-    }
-
-    private void startCpuPacer() {
-        if (cpuPacerThread != null) return;
-        cpuPacerThread = new Thread(() -> {
-            while (!Thread.interrupted()) {
-                PendingIdle p = cpuQueue.peek();
-                if (p == null) {
-                    java.util.concurrent.locks.LockSupport.parkNanos(500_000L);
-                    continue;
-                }
-                long now = System.nanoTime();
-                if (now >= p.targetNs) {
-                    if (cpuQueue.remove(p)) {
-                        sendIdleNotify(p.window, p.pixmap, p.serial, p.idleFence);
-                    }
-                } else {
-                    long diff = p.targetNs - now;
-                    if (diff > 2_000_000L)
-                        java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
-                    else
-                        Thread.yield();
-                }
-            }
-        }, "PresentPacer-CPU");
-        cpuPacerThread.setDaemon(true);
-        cpuPacerThread.setPriority(Thread.MAX_PRIORITY);
-        cpuPacerThread.start();
-    }
-
-    private volatile boolean choreographerPosted = false;
-    private final android.view.Choreographer.FrameCallback vsyncCallback = frameTimeNs -> {
-        choreographerPosted = false;
-        boolean anyRemaining = false;
-        for (java.util.Iterator<java.util.Map.Entry<Integer, PendingIdle>> it =
-             pendingIdles.entrySet().iterator(); it.hasNext(); ) {
-            PendingIdle p = it.next().getValue();
-            if (frameTimeNs >= p.targetNs) {
-                if (p.vsyncSkips > 0) {
-                    p.vsyncSkips--;
-                    anyRemaining = true;
-                } else if (pendingIdles.remove(p.window.id, p)) {
-                    sendIdleNotify(p.window, p.pixmap, p.serial, p.idleFence);
-                }
-            } else {
-                anyRemaining = true;
-            }
-        }
-        if (anyRemaining) postChoreographerCallback();
-    };
-
-    private void postChoreographerCallback() {
-        if (choreographer == null || choreographerPosted) return;
-        choreographerPosted = true;
-        choreographer.postFrameCallback(vsyncCallback);
-    }
-
-    private static class WindowTiming { long nextIdleNs = 0; }
-    private final java.util.concurrent.ConcurrentHashMap<Integer, WindowTiming> windowTimings =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
+    // The renderer parameter is unused since pacing moved to its own thread; kept so the call sites stay as they are.
     private void scheduleIdleNotify(Window window, Pixmap pixmap, int serial,
                                     int idleFence, int targetFps, VulkanRenderer renderer) {
         if (targetFps <= 0) {
@@ -176,42 +163,15 @@ public class PresentExtension implements Extension {
             return;
         }
 
-        final long frameNs = 1_000_000_000L / targetFps;
-        long now = System.nanoTime();
-
-        WindowTiming wt = windowTimings.computeIfAbsent(window.id, k -> new WindowTiming());
-        if (wt.nextIdleNs <= now - frameNs) {
-            wt.nextIdleNs = now + frameNs;
-        } else {
-            wt.nextIdleNs += frameNs;
-        }
-        long fireTime = wt.nextIdleNs - FIRE_EARLY_NS;
-
-        android.view.Choreographer ch = tryGetChoreographer(renderer);
-        if (ch != null) {
-            PendingIdle superseded = pendingIdles.put(window.id,
-                    new PendingIdle(window, pixmap, serial, idleFence, fireTime, 0));
-            if (superseded != null) {
-                if (eagerIdleRelease) {
-                    sendIdleNotify(superseded.window, superseded.pixmap,
-                            superseded.serial, superseded.idleFence);
-                } else if (supersededDrops++ < 8) {
-                    android.util.Log.w("PresentExtension", "pending idle superseded and dropped"
-                            + " for window 0x" + Integer.toHexString(window.id)
-                            + " serial " + superseded.serial);
-                }
-            }
-            postChoreographerCallback();
-        } else {
-            if (eagerIdleRelease) {
-                for (PendingIdle q : cpuQueue) {
-                    if (q.window == window && cpuQueue.remove(q)) {
-                        sendIdleNotify(q.window, q.pixmap, q.serial, q.idleFence);
-                    }
-                }
-            }
-            cpuQueue.offer(new PendingIdle(window, pixmap, serial, idleFence, fireTime, 0));
-        }
+        final PendingIdle idle = new PendingIdle(window, pixmap, serial, idleFence);
+        final boolean eager = eagerIdleRelease;
+        Handler handler = pacerHandler();
+        boolean queued = handler != null && handler.post(() -> {
+            if (eager) releaseAll(pacer.releaseWindow(window.id));
+            pacer.enqueue(window.id, idle);
+            postVsyncCallback();
+        });
+        if (!queued) sendIdleNotify(window, pixmap, serial, idleFence);
     }
 
     private static abstract class ClientOpcodes {
