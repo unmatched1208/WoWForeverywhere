@@ -304,6 +304,8 @@ class LsfgQuickMenuState(
     val onMultiplierChanged: (Int) -> Unit = {},
     val onFlowScaleChanged: (Float) -> Unit = {},
     val onPerformanceModeChanged: (Boolean) -> Unit = {},
+    /** After the backend switch is applied: the game's frame-rate cap depends on which backend generates. */
+    val onBackendChanged: (String) -> Unit = {},
 )
 
 @Composable
@@ -344,6 +346,7 @@ fun QuickMenu(
     val onLsfgMultiplierChanged = lsfg.onMultiplierChanged
     val onLsfgFlowScaleChanged = lsfg.onFlowScaleChanged
     val onLsfgPerformanceModeChanged = lsfg.onPerformanceModeChanged
+    val onLsfgBackendChanged = lsfg.onBackendChanged
     val exitGameItem = QuickMenuItem(
         id = QuickMenuAction.EXIT_GAME,
         icon = Icons.AutoMirrored.Filled.ExitToApp,
@@ -731,6 +734,7 @@ fun QuickMenu(
                                                 container?.let {
                                                     app.gamenative.utils.LsfgQuickMenuHelper.applyBackend(it, backend)
                                                 }
+                                                onLsfgBackendChanged(backend)
                                             },
                                             presentMode = lsfgPresentMode,
                                             onPresentModeChanged = { mode ->

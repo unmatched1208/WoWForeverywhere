@@ -2,6 +2,9 @@ package com.winlator.widget;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.os.Build;
+import android.util.Log;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.ViewGroup;
@@ -23,6 +26,8 @@ public class XServerView extends SurfaceView implements SurfaceHolder.Callback, 
     private final XServer xServer;
     private final ExecutorService eventExecutor = Executors.newSingleThreadExecutor();
     private int frameRateLimit = 0;
+    // Refresh rate this surface asks the display for; 0 leaves it to the system.
+    private float preferredDisplayRate = 0f;
 
     public XServerView(Context context, XServer xServer, String selectedRenderer) {
         super(context);
@@ -54,6 +59,8 @@ public class XServerView extends SurfaceView implements SurfaceHolder.Callback, 
         if (renderer instanceof ASurfaceRenderer scRenderer) {
             scRenderer.onSurfaceCreated(holder.getSurface());
         }
+        // A new surface starts without a frame-rate vote.
+        applyPreferredDisplayRate();
     }
 
     @Override
@@ -91,6 +98,28 @@ public class XServerView extends SurfaceView implements SurfaceHolder.Callback, 
         this.frameRateLimit = Math.max(0, frameRateLimit);
         if (renderer instanceof VulkanRenderer vkRenderer) {
             vkRenderer.setFpsLimit(this.frameRateLimit);
+        }
+    }
+
+    /**
+     * Asks the display to refresh at {@code hz} while this surface is shown (0 drops the request). Without a request,
+     * Android 15 and later run games at 60 Hz, which would cap frame generation and any limit above 60.
+     */
+    public void setPreferredDisplayRate(float hz) {
+        float rate = hz > 0f ? hz : 0f;
+        if (rate == preferredDisplayRate) return;
+        preferredDisplayRate = rate;
+        applyPreferredDisplayRate();
+    }
+
+    private void applyPreferredDisplayRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        Surface surface = getHolder().getSurface();
+        if (surface == null || !surface.isValid()) return;
+        try {
+            surface.setFrameRate(preferredDisplayRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (RuntimeException e) {
+            Log.w("XServerView", "Couldn't request a display refresh rate of " + preferredDisplayRate + " Hz", e);
         }
     }
 

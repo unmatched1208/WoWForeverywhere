@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Color
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -111,6 +113,7 @@ import app.gamenative.ui.screen.wow.auth.BattleNetBrowserLogin
 import app.gamenative.ui.widget.PerformanceHudView
 import app.gamenative.utils.AssetUtils
 import app.gamenative.utils.ContainerUtils
+import app.gamenative.utils.FramePacingPolicy
 import app.gamenative.utils.downloader.CoreDriverDownloader
 import app.gamenative.utils.LsfgQuickMenuHelper
 import app.gamenative.utils.LsfgVkManager
@@ -261,6 +264,21 @@ private fun detectMaxRefreshRateHz(context: Context, attachedView: View?): Int {
         ?.roundToInt()
         ?.coerceAtLeast(5)
         ?: DEFAULT_FPS_LIMITER_MAX_HZ
+}
+
+/** The refresh rates the game's display offers at its current resolution, and the one it runs at now. */
+private fun displayRefreshRates(context: Context, attachedView: View?): Pair<List<Float>, Float> {
+    val display = attachedView?.display
+        ?: context.display
+        ?: ContextCompat.getSystemService(context, DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+        ?: return emptyList<Float>() to 0f
+    val current = display.mode
+    val rates = display.supportedModes
+        .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        .map { it.refreshRate }
+        .filter { it.isFinite() && it > 1f }
+        .distinct()
+    return rates to display.refreshRate
 }
 
 private data class XServerViewReleaseBinding(
@@ -596,6 +614,7 @@ fun XServerScreen(
     var lsfgMultiplier by rememberSaveable(container.id) { mutableIntStateOf(initialLsfgSettings.multiplier) }
     var lsfgFlowScale by rememberSaveable(container.id) { mutableStateOf(initialLsfgSettings.flowScale) }
     var lsfgPerformanceMode by rememberSaveable(container.id) { mutableStateOf(initialLsfgSettings.performanceMode) }
+    var lsfgBackend by remember(container.id) { mutableStateOf(LsfgVkManager.backend(container)) }
 
     fun persistFpsLimiterState() {
         container.putExtra(FPS_LIMITER_ENABLED_EXTRA, fpsLimiterEnabled)
@@ -675,19 +694,33 @@ fun XServerScreen(
         }
     }
 
+    fun currentFrameGeneration(): FramePacingPolicy.FrameGeneration = when {
+        !isLsfgAvailable || lsfgMultiplier < 2 -> FramePacingPolicy.FrameGeneration.OFF
+        lsfgBackend == LsfgVkManager.BACKEND_LEGACY -> FramePacingPolicy.FrameGeneration.LEGACY
+        else -> FramePacingPolicy.FrameGeneration.NATIVE
+    }
+
     fun applyFpsLimiterToEngines(limit: Int) {
-        // With LSFG active the layer owns ALL pacing (vsync-locked via
-        // vsync.txt) and presents at limit * multiplier. Both the renderer's
-        // SurfaceControl frame-rate hint and the PresentExtension's scheduled
-        // idle-release pacing must stay off: the hint would clamp the display
-        // to the base rate, and the extension's Choreographer-scheduled pixmap
-        // releases mix stale pixmaps under multiplied present traffic
-        // (measured as constant multi-exposure ghosting on the X11/turnip
-        // present path).
-        xServerView?.setFrameRateLimit(if (isLsfgAvailable && lsfgMultiplier >= 2) 0 else limit)
+        // The legacy layer owns all pacing (vsync-locked via vsync.txt) and presents
+        // at limit * multiplier, so the X server must not hold pixmaps back then: its
+        // releases would mix stale pixmaps under multiplied present traffic (measured
+        // as constant multi-exposure ghosting on the X11/turnip present path). Native
+        // frame generation runs in the renderer and the game presents only real
+        // frames, so there the game is capped at panel / multiplier: every frame
+        // above that would be rendered for nothing. See FramePacingPolicy.
+        val frameGeneration = currentFrameGeneration()
+        val (supportedRates, currentRate) = displayRefreshRates(context, xServerView as? View)
+        val plan = FramePacingPolicy.plan(limit, frameGeneration, lsfgMultiplier, supportedRates, currentRate)
+        // The renderer's SurfaceControl hint is per game frame, which would clamp the
+        // display to the base rate under frame generation.
+        xServerView?.setFrameRateLimit(if (frameGeneration == FramePacingPolicy.FrameGeneration.OFF) plan.presentLimit else 0)
         xServerView?.getxServer()
             ?.getExtension<PresentExtension>(PresentExtension.MAJOR_OPCODE.toInt())
-            ?.setFrameRateLimit(if (isLsfgAvailable && lsfgMultiplier >= 2) 0 else limit)
+            ?.apply {
+                setDisplayRefreshRate(currentRate)
+                setFrameRateLimit(plan.presentLimit)
+            }
+        (xServerView as? XServerView)?.setPreferredDisplayRate(plan.displayRate)
         // Not disarmed with LSFG: the layer only multiplies Vulkan-swapchain
         // presents, so SHM-presenting games never pass through it and would
         ShmFramePacer.setFrameRateLimit(limit)
@@ -748,6 +781,28 @@ fun XServerScreen(
             fpsLimiterTarget = clampedTarget
         }
         applyFpsLimiterToEngines(effectiveFpsLimit())
+    }
+
+    // The display can switch refresh rate while the game runs, not least because the
+    // game surface asked for one: the present pacer's vsync grid, the frame-generation
+    // base cap and the renderer's idea of the panel rate follow it.
+    DisposableEffect(xServerView) {
+        val view = xServerView as? View
+        val displayManager = ContextCompat.getSystemService(context, DisplayManager::class.java)
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+
+            override fun onDisplayRemoved(displayId: Int) = Unit
+
+            override fun onDisplayChanged(displayId: Int) {
+                val display = view?.display ?: return
+                if (display.displayId != displayId) return
+                applyFpsLimiterToEngines(effectiveFpsLimit())
+                (xServerView?.renderer as? VulkanRenderer)?.setFrameGenerationRefreshRate(display.refreshRate)
+            }
+        }
+        if (view != null) displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        onDispose { displayManager?.unregisterDisplayListener(listener) }
     }
 
     fun restorePerformanceHudPosition() {
@@ -2761,6 +2816,10 @@ fun XServerScreen(
                 onMultiplierChanged = ::applyLsfgMultiplier,
                 onFlowScaleChanged = ::applyLsfgFlowScale,
                 onPerformanceModeChanged = ::applyLsfgPerformanceMode,
+                onBackendChanged = { backend ->
+                    lsfgBackend = backend
+                    applyFpsLimiterToEngines(effectiveFpsLimit())
+                },
             ),
             onAnimationComplete = { isMenuVisible ->
                 if (isMenuVisible) {
